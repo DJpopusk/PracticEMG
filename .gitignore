@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Данные: сырые записи и сгенерированное (не коммитим)
+data/raw/
+data/processed/
+data/manifest_auto_*.csv
+data/rep_counts.json
+
+# Личные/отчётные документы практики (не для публичного репозитория)
+ОТЧЁТ_ЦПК.md
+ОТЧЁТ_практика.md
+ИТОГ_проекта.md
+
+# Логи и временное
+*.log
+scratch/
+tmp/
