@@ -53,8 +53,26 @@ class PositionalEncoding(nn.Module):
 
 
 class CNNTransformer(nn.Module):
+    def _in_norm(self, x):
+        """Per-window instance-норма (каждое окно само-нормируется) — уменьшает разрыв
+        распределений между сеансами (domain shift). Считается ПО ГРУППАМ каналов, чтобы
+        не смешивать масштабы EMG-полосы / низких частот / акселерометра."""
+        n = self.cfg_n_emg
+        groups = [(0, n), (n, 2 * n), (2 * n, x.shape[1])]  # EMG-полоса, низкие, акс
+        outs = []
+        for a, b in groups:
+            if b <= a:
+                continue
+            g = x[:, a:b]
+            mu = g.mean(dim=(1, 2), keepdim=True)
+            sd = g.std(dim=(1, 2), keepdim=True) + 1e-5     # общий масштаб группы (сохраняет соотношение каналов)
+            outs.append((g - mu) / sd)
+        return torch.cat(outs, dim=1)
+
     def __init__(self, n_channels: int, n_classes: int, cfg: Config):
         super().__init__()
+        self.cfg_n_emg = cfg.n_emg
+        self.use_in_norm = bool(getattr(cfg, "in_norm", False))
         self.stem = MultiScaleConv(n_channels, cfg.cnn_hidden, cfg.cnn_kernels)
 
         # свёртка по каналам с уменьшением временного разрешения
@@ -75,18 +93,30 @@ class CNNTransformer(nn.Module):
         )
         self.transformer = nn.TransformerEncoder(enc_layer, num_layers=cfg.n_layers)
 
+        # ветка инженерных признаков окна (Hudgins + акс), если заданы
+        self.n_feat = int(getattr(cfg, "n_feat", 0) or 0)
+        head_in = cfg.d_model
+        if self.n_feat > 0:
+            self.feat_proj = nn.Sequential(
+                nn.LayerNorm(self.n_feat), nn.Linear(self.n_feat, cfg.d_model // 2), nn.GELU())
+            head_in += cfg.d_model // 2
+
         self.head = nn.Sequential(
-            nn.LayerNorm(cfg.d_model),
+            nn.LayerNorm(head_in),
             nn.Dropout(cfg.dropout),
-            nn.Linear(cfg.d_model, n_classes),
+            nn.Linear(head_in, n_classes),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, C, T)
+    def forward(self, x: torch.Tensor, feat: torch.Tensor = None) -> torch.Tensor:
+        # x: (B, C, T); feat: (B, n_feat) или None
+        if self.use_in_norm:
+            x = self._in_norm(x)      # само-нормировка окна (устойчивость к смене сеанса)
         x = self.stem(x)              # (B, hidden*len(k), T)
         x = self.channel_conv(x)      # (B, d_model, T')
         x = x.transpose(1, 2)         # (B, T', d_model)
         x = self.pos(x)
         x = self.transformer(x)       # (B, T', d_model)
         x = x.mean(dim=1)             # усреднение по времени -> (B, d_model)
+        if self.n_feat > 0 and feat is not None:
+            x = torch.cat([x, self.feat_proj(feat)], dim=1)
         return self.head(x)           # (B, n_classes)

@@ -1,4 +1,4 @@
-"""Честная оценка по сессиям: LOBO (матрица ошибок, точность по каждой сессии)
+"""Честная оценка по сессиям: LOSO (матрица ошибок, точность по каждой сессии)
 и кривая обучения (точность vs число обучающих сессий)."""
 from __future__ import annotations
 
@@ -72,8 +72,8 @@ def movement_only(model, ds: EMGWindowDataset, names, rest_name: str = "rest", d
     rest_idx = names.index(rest_name) if rest_name in names else -1
     loader = DataLoader(ds, batch_size=64)
     ys, ps = [], []
-    for xb, yb in loader:
-        logits = model(xb.to(device)).clone()
+    for xb, fb, yb in loader:
+        logits = model(xb.to(device), fb.to(device) if fb.numel() else None).clone()
         if rest_idx >= 0:
             logits[:, rest_idx] = -1e9        # rest не может быть предсказанием
         ps.append(logits.argmax(1).cpu().numpy())
@@ -88,7 +88,7 @@ def movement_only(model, ds: EMGWindowDataset, names, rest_name: str = "rest", d
     return {"accuracy": acc, "f1_macro": f1}, yt, yp
 
 
-def lobo(DS, cfg: Config, epochs: int = 50):
+def loso(DS, cfg: Config, epochs: int = 50):
     """Leave-one-session-out. Возврат: точность по каждой сессии, суммарная матрица, классы."""
     cfg.max_epochs = epochs
     dev = pick_device(cfg.device)
@@ -104,14 +104,14 @@ def lobo(DS, cfg: Config, epochs: int = 50):
     return per_session, CM, names
 
 
-def compute_report(DS, cfg: Config, epochs: int = 40, with_lobo: bool = True):
-    """Посчитать отчёт: кривая по сессиям (+ LOBO по каждой + матрица ошибок). Небыстро."""
+def compute_report(DS, cfg: Config, epochs: int = 40, with_loso: bool = True):
+    """Посчитать отчёт: кривая по сессиям (+ LOSO по каждой + матрица ошибок). Небыстро."""
     names = DS[sorted(DS)[0]].label_names
     report = {"names": list(names), "sessions": [str(s) for s in sorted(DS)],
               "learning_curve": {str(k): v for k, v in learning_curve(DS, cfg, epochs=epochs).items()}}
-    if with_lobo:
-        per_session, CM, _ = lobo(DS, cfg, epochs=epochs)
-        report["lobo"] = {str(s): {"accuracy": m["accuracy"], "f1_macro": m["f1_macro"]}
+    if with_loso:
+        per_session, CM, _ = loso(DS, cfg, epochs=epochs)
+        report["loso"] = {str(s): {"accuracy": m["accuracy"], "f1_macro": m["f1_macro"]}
                           for s, m in per_session.items()}
         report["confusion"] = CM.tolist()
     return report

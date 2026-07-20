@@ -118,14 +118,15 @@ def make_manifests(sessions, raw_dir):
     return move_out, rest_csv
 
 
-def _balance_rest(X, y, groups, rest_idx, ratio=1.5):
-    """Сбалансировать rest к движениям (несёт с собой groups). rest_from_quiet + rest-файлы
-    дают ОЧЕНЬ много покоя — он давит движения. Ограничиваем rest сверху до ratio*медианы
-    окон движений (или досэмплим, если мало). ratio=1.5: покой чуть больше типичного класса."""
+def _balance_rest(X, y, groups, F, rest_idx, ratio=1.5):
+    """Сбалансировать rest к движениям (несёт с собой groups и признаки F). Ограничиваем
+    rest сверху до ratio*медианы окон движений (или досэмплим, если мало)."""
+    def take(idx):
+        return X[idx], y[idx], groups[idx], (F[idx] if F is not None else None)
     counts = np.bincount(y, minlength=rest_idx + 1)
     mov = np.array([c for i, c in enumerate(counts) if i != rest_idx and c > 0])
     if len(mov) == 0:
-        return X, y, groups
+        return X, y, groups, F
     target = max(1, int(ratio * np.median(mov)))
     n_rest = int(counts[rest_idx])
     rng = np.random.RandomState(42)
@@ -136,34 +137,50 @@ def _balance_rest(X, y, groups, rest_idx, ratio=1.5):
     elif 0 < n_rest < target:                             # мало -> досэмплить (редкий случай)
         keep = np.concatenate([rest_pos, rng.choice(rest_pos, target - n_rest, replace=True)])
     else:
-        return X, y, groups
+        return X, y, groups, F
     idx = np.concatenate([other, keep])
     rng.shuffle(idx)
-    return X[idx], y[idx], groups[idx]
+    return take(idx)
+
+
+def _load_rep_cache():
+    """Кеш числа повторов. Формат: {файл: {"n": 45, "src": "marker"|"manual"}}.
+
+    Старый формат {файл: 45} тоже читается, но помечается src="legacy" и НЕ считается
+    известным числом: в нём не сохранилось, откуда взялось значение.
+    """
+    if not os.path.exists(REP_COUNTS_PATH):
+        return {}
+    with open(REP_COUNTS_PATH, encoding="utf-8") as f:
+        raw = json.load(f)
+    out = {}
+    for k, v in raw.items():
+        out[k] = dict(v) if isinstance(v, dict) else {"n": int(v), "src": "legacy"}
+    return out
 
 
 def gather_rep_counts(sessions, raw_dir, cfg, ask=True, file_counts=None):
     """Собрать число повторов на каждый файл движения. Кеш в data/rep_counts.json.
 
-    Приоритет источников разметки:
-      1) маркер в имени файла '_x45' (file_counts) — ground-truth, не спрашиваем;
-      2) кеш data/rep_counts.json;
-      3) интерактивный ввод (ask=True): Enter = авто-оценка, skip/0 = по порогу.
-    Файлы без числа размечаются порогом активности (частичная разметка — это норм).
-    Возврат: {имя_файла: n_reps}.
+    По счёту размечаются ТОЛЬКО файлы, где число реально известно:
+      1) маркер в имени файла '_x45' (src="marker");
+      2) введённое вручную число (src="manual").
+    Авто-оценка — только подсказка при вводе, в разметку она не идёт: она подгоняется
+    под диапазон rep_target_lo..hi и для файла с другим числом повторов даст число из
+    этого диапазона, а не настоящее. Все остальные файлы (в т.ч. записи со старым
+    форматом кеша, src="legacy") размечаются порогом активности.
+    Возврат: {имя_файла: n_reps} — только известные числа.
     """
-    cache = {}
-    if os.path.exists(REP_COUNTS_PATH):
-        with open(REP_COUNTS_PATH, encoding="utf-8") as f:
-            cache = json.load(f)
+    cache = _load_rep_cache()
     if file_counts:                       # маркеры из имён файлов — высший приоритет
-        cache.update({str(k): int(v) for k, v in file_counts.items()})
+        cache.update({str(k): {"n": int(v), "src": "marker"} for k, v in file_counts.items()})
 
     files = [(key, cls, f) for key, info in sorted(sessions.items())
              for cls, f in info["files"].items() if cls in MOVES]
-    new_files = [t for t in files if str(t[2]) not in cache]
+    known = {"marker", "manual", "threshold"}
+    new_files = [t for t in files if cache.get(str(t[2]), {}).get("src") not in known]
     if ask and new_files:
-        print("\n=== Число повторов по файлам (Enter = принять авто-оценку, 0/пусто/skip = по порогу) ===")
+        print("\n=== Число повторов по файлам (Enter/skip = размечать порогом, не по счёту) ===")
         for key, cls, f in new_files:
             rec = trim_recording(parse_txt(os.path.join(raw_dir, str(f)),
                                            n_emg=cfg.n_emg, n_gyro=cfg.n_gyro), cfg.trim_sec)
@@ -174,24 +191,26 @@ def gather_rep_counts(sessions, raw_dir, cfg, ask=True, file_counts=None):
                                       min_gap_ms=cfg.rep_min_gap_ms, prominence=cfg.rep_prominence,
                                       target=tgt)
             try:
-                ans = input(f"  {f} ({key} {cls}): авто-оценка {auto}. Сколько было повторов? [{auto}] > ").strip()
+                ans = input(f"  {f} ({key} {cls}): подсказка ~{auto} "
+                            f"(подогнана под {cfg.rep_target_lo}-{cfg.rep_target_hi}, "
+                            f"не истина). Сколько было повторов? [Enter=порог] > ").strip()
             except EOFError:
                 ans = ""
-            if ans.lower() in ("skip", "s", "0"):
-                cache[str(f)] = 0          # 0 = не размечать по счёту, идём через порог
-            elif ans == "":
-                cache[str(f)] = int(auto)
-            elif ans.isdigit():
-                cache[str(f)] = int(ans)
+            if ans.isdigit() and int(ans) > 0:
+                cache[str(f)] = {"n": int(ans), "src": "manual"}
             else:
-                cache[str(f)] = int(auto)
+                cache[str(f)] = {"n": 0, "src": "threshold"}   # размечаем порогом
         os.makedirs("data", exist_ok=True)
-        with open(REP_COUNTS_PATH, "w", encoding="utf-8") as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
+        with open(REP_COUNTS_PATH, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh, ensure_ascii=False, indent=2)
         print(f"  сохранено в {REP_COUNTS_PATH}")
 
-    # 0 означает «по порогу» -> убираем из словаря, чтобы build_dataset шёл старым путём
-    return {k: v for k, v in cache.items() if v and int(v) > 0}
+    counts = {k: v["n"] for k, v in cache.items()
+              if v.get("src") in ("marker", "manual") and int(v.get("n", 0)) > 0}
+    n_thr = len(files) - sum(1 for _, _, f in files if str(f) in counts)
+    print(f"  разметка: по счёту {len(files) - n_thr} файлов (маркер/вручную), "
+          f"порогом {n_thr}")
+    return counts
 
 
 def _class_weights(y, nc, rest_idx, rest_mult):
@@ -205,16 +224,19 @@ def _combine(move_dss, rest_ds, rest_idx, rest_ratio=1.5):
     """Собрать обучающую выборку: движения + общий rest, с балансировкой покоя.
     Возврат (X, y, groups): groups = ИНДЕКС СЕССИИ на окно — чтобы делить train/val по
     сессиям, а не случайно (иначе перекрытые на 75% окна текут между train и val = leakage)."""
-    Xs, ys, gs = [], [], []
+    Xs, ys, gs, Fs = [], [], [], []
     for g, d in enumerate(move_dss):                      # каждая сессия движений — своя группа
         Xs.append(d.X); ys.append(d.y); gs.append(np.full(len(d.y), g, dtype=np.int64))
+        Fs.append(d.F)
     if rest_ds is not None:                               # rest бьём на блоки-группы (тоже не течёт)
         base = len(move_dss)
         nchunks = max(1, len(move_dss))
         rg = base + (np.arange(len(rest_ds.y)) * nchunks) // max(1, len(rest_ds.y))
         Xs.append(rest_ds.X); ys.append(rest_ds.y); gs.append(rg.astype(np.int64))
+        Fs.append(rest_ds.F)
     X, y, groups = np.concatenate(Xs), np.concatenate(ys), np.concatenate(gs)
-    return _balance_rest(X, y, groups, rest_idx, rest_ratio)
+    F = np.concatenate(Fs) if all(f is not None for f in Fs) else None
+    return _balance_rest(X, y, groups, F, rest_idx, rest_ratio)
 
 
 def _group_val_split(y, groups, frac=0.2, seed=42):
@@ -234,9 +256,9 @@ def main():
     ap.add_argument("--out", default="data/models/cnn_transformer.pt")
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--device", default=None, help="cuda | cpu | mps (по умолч. авто)")
-    ap.add_argument("--no-lobo", action="store_true", help="пропустить честную оценку")
+    ap.add_argument("--no-loso", action="store_true", help="пропустить честную оценку")
     ap.add_argument("--no-curve", action="store_true", help="пропустить кривую обучения (тяжёлая/хрупкая)")
-    ap.add_argument("--eval-epochs", type=int, default=35, help="эпох на фолд в LOBO/кривой")
+    ap.add_argument("--eval-epochs", type=int, default=35, help="эпох на фолд в LOSO/кривой")
     ap.add_argument("--rest-weight", type=float, default=1.0,
                     help="множитель веса класса rest в лоссе (>1 = сильнее ловим покой, <1 = меньше)")
     ap.add_argument("--rest-ratio", type=float, default=1.5,
@@ -246,6 +268,12 @@ def main():
                     help="не спрашивать число повторов (взять из кеша rep_counts.json / порог)")
     ap.add_argument("--norm", choices=["zscore", "robust"], default="zscore",
                     help="нормировка EMG: zscore (по-канальная) | robust (сохраняет соотношение амплитуд)")
+    ap.add_argument("--band-low", type=float, default=None,
+                    help="нижняя граница полосы EMG, Гц (по умолч. из config)")
+    ap.add_argument("--band-high", type=float, default=None,
+                    help="верхняя граница полосы EMG, Гц; 0 = не резать сверху (highpass до Найквиста)")
+    ap.add_argument("--no-low", action="store_true",
+                    help="не добавлять отдельный низкочастотный блок 0.5-5 Гц")
     ap.add_argument("--clean", action="store_true",
                     help="чистить окна движений по распайке (выкид, где горит не та мышца)")
     ap.add_argument("--sessions", default=None,
@@ -263,6 +291,12 @@ def main():
     cfg = Config()
     cfg.task = "movement_side"   # классы вида curl_right / lateral_left ...
     cfg.norm = args.norm
+    if args.band_low is not None:
+        cfg.band_low = args.band_low
+    if args.band_high is not None:
+        cfg.band_high = args.band_high
+    if args.no_low:
+        cfg.use_low = False
     cfg.max_epochs = args.epochs
     for a, c in [("rep_smooth_ms", "rep_smooth_ms"), ("rep_min_gap_ms", "rep_min_gap_ms"),
                  ("rep_prominence", "rep_prominence")]:
@@ -316,30 +350,43 @@ def main():
     print(f"  rest (общий набор): {len(rest_ds.y) if rest_ds is not None else 0} окон из rest-файлов "
           f"(+ тихие окна из движений) · баланс rest ×{args.rest_ratio} медианы движений · вес ×{args.rest_weight}")
 
-    lobo_res, curve, cm = {}, {}, None
-    if len(DS) >= 2 and not args.no_lobo:
+    loso_res, curve, cm = {}, {}, None
+    if len(DS) >= 2 and not args.no_loso:
         from torch.utils.data import DataLoader
         from utils.metrics import confusion
         from utils.evaluate import learning_curve, movement_only
         cfg.max_epochs = args.eval_epochs
         nmov = len([n for n in names if n != "rest"])
-        print(f"\n=== Честная оценка (LOBO, movement-only, {args.eval_epochs} эпох/фолд) ===")
+        print(f"\n=== Честная оценка (LOSO, movement-only, {args.eval_epochs} эпох/фолд) ===")
         cm = np.zeros((len(names), len(names)), dtype=int)
         for test_s in sorted(DS):
             tr = [DS[s] for s in DS if s != test_s]
-            Xtr, ytr, gtr = _combine(tr, rest_ds, rest_idx, args.rest_ratio)   # движения + общий rest
+            Xtr, ytr, gtr, Ftr = _combine(tr, rest_ds, rest_idx, args.rest_ratio)   # + признаки
             it, iv = _group_val_split(ytr, gtr, frac=0.2)   # val = отдельные сессии (без утечки)
             m = CNNTransformer(cfg.n_channels, len(names), cfg)
-            res = train_model(m, EMGWindowDataset(Xtr[it], ytr[it], augment=not args.no_augment),
-                              EMGWindowDataset(Xtr[iv], ytr[iv]), cfg,
+            fit = Ftr[it] if Ftr is not None else None
+            fiv = Ftr[iv] if Ftr is not None else None
+            res = train_model(m, EMGWindowDataset(Xtr[it], ytr[it], augment=not args.no_augment, F=fit),
+                              EMGWindowDataset(Xtr[iv], ytr[iv], F=fiv), cfg,
                               class_weights=_class_weights(ytr, len(names), rest_idx, args.rest_weight),
                               verbose=False)
-            met, yt, yp = movement_only(res["model"], EMGWindowDataset(DS[test_s].X, DS[test_s].y), names, device=dev)
-            lobo_res[str(test_s)] = met
+            met, yt, yp = movement_only(res["model"],
+                                        EMGWindowDataset(DS[test_s].X, DS[test_s].y, F=DS[test_s].F),
+                                        names, device=dev)
+            loso_res[str(test_s)] = met
             cm += confusion(yt, yp, len(names))
-            print(f"  тест на сессии {test_s}: move-acc={met['accuracy']:.3f} f1={met['f1_macro']:.3f}")
-        print(f"  СРЕДНЕЕ (movement-only): acc={np.mean([m['accuracy'] for m in lobo_res.values()]):.3f}  (случайно={1/nmov:.2f})")
-        cm = cm.tolist()   # матрица готова СРАЗУ после LOBO — не теряем её, если кривая упадёт
+            # полная оценка со ВСЕМИ классами (включая rest) на тестовой сессии
+            import torch as _t
+            with _t.no_grad():
+                _ff = (_t.from_numpy(DS[test_s].F).float().to(dev)
+                       if DS[test_s].F is not None else None)
+                fp = res["model"](_t.from_numpy(DS[test_s].X).float().to(dev), _ff).argmax(1).cpu().numpy()
+            full_acc = float((fp == DS[test_s].y).mean())
+            met["full_acc"] = full_acc
+            print(f"  тест на сессии {test_s}: move-acc={met['accuracy']:.3f} f1={met['f1_macro']:.3f} | полная(с rest)={full_acc:.3f}")
+        print(f"  СРЕДНЕЕ movement-only={np.mean([m['accuracy'] for m in loso_res.values()]):.3f} "
+              f"(случайно={1/nmov:.2f}) | полная(с rest)={np.mean([m['full_acc'] for m in loso_res.values()]):.3f}")
+        cm = cm.tolist()   # матрица готова СРАЗУ после LOSO — не теряем её, если кривая упадёт
         if not args.no_curve:
             print("Кривая обучения (точность vs число обучающих сессий)...")
             S = len(DS)
@@ -353,18 +400,20 @@ def main():
 
     # финальная модель на ВСЕХ движениях + общий rest -> чекпойнт
     print("\n=== Обучаю финальную модель ===")
-    X, y, groups = _combine([DS[s] for s in DS], rest_ds, rest_idx, args.rest_ratio)
+    X, y, groups, F = _combine([DS[s] for s in DS], rest_ds, rest_idx, args.rest_ratio)
     it, iv = _group_val_split(y, groups, frac=0.2)   # val = отдельные сессии (без утечки окон)
     model = CNNTransformer(cfg.n_channels, len(names), cfg)
-    res = train_model(model, EMGWindowDataset(X[it], y[it], augment=not args.no_augment),
-                      EMGWindowDataset(X[iv], y[iv]), cfg,
+    Fit = F[it] if F is not None else None
+    Fiv = F[iv] if F is not None else None
+    res = train_model(model, EMGWindowDataset(X[it], y[it], augment=not args.no_augment, F=Fit),
+                      EMGWindowDataset(X[iv], y[iv], F=Fiv), cfg,
                       class_weights=_class_weights(y, len(names), rest_idx, args.rest_weight), verbose=True)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     save_checkpoint(res["model"], cfg, names, args.out,
                     history=res["history"], best_f1=res["best_f1"],
-                    lobo=lobo_res, learning_curve=curve, confusion=cm)
+                    loso=loso_res, learning_curve=curve, confusion=cm)
     print(f"\nГотово. Чекпойнт: {args.out}  (val-F1={res['best_f1']:.3f})")
-    print("LOBO и кривая обучения сохранены В чекпойнт — их видно в 04-м ноутбуке без переобучения.")
+    print("LOSO и кривая обучения сохранены В чекпойнт — их видно в 04-м ноутбуке без переобучения.")
 
 
 if __name__ == "__main__":

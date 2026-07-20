@@ -178,7 +178,11 @@ class RealtimeClassifier:
         if wins.shape[0] == 0:
             return None
         x = torch.from_numpy(wins[-1].T[None]).float().to(self.device)  # (1, C, win)
-        probs = torch.softmax(self.model(x), dim=1)[0].cpu().numpy()
+        feat = None
+        if getattr(self.cfg, "n_feat", 0):
+            from utils.preprocess import window_features
+            feat = torch.from_numpy(window_features(wins[-1], self.cfg.n_emg)[None]).float().to(self.device)
+        probs = torch.softmax(self.model(x, feat), dim=1)[0].cpu().numpy()
         k = int(probs.argmax())
         conf = float(probs[k])
         allp = {n: float(probs[i]) for i, n in enumerate(self.names)}

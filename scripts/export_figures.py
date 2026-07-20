@@ -2,7 +2,7 @@
 
 Запуск:  python scripts/export_figures.py
 Генерирует: сигнал до/после фильтра + спектр, огибающая с повторами, RMS по каналам,
-матрица ошибок и кривая обучения (из чекпойнта, если есть LOBO).
+матрица ошибок и кривая обучения (из чекпойнта, если есть LOSO).
 """
 import os, sys, glob
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -108,7 +108,7 @@ def fig_checkpoint():
                 plt.text(j, i, f"{cn[i,j]:.0f}", ha="center", va="center",
                          color="white" if cn[i, j] > 50 else "black", fontsize=8)
         plt.xlabel("предсказано"); plt.ylabel("истинно")
-        plt.title("Матрица ошибок (% по строке), LOBO"); plt.tight_layout()
+        plt.title("Матрица ошибок (% по строке), LOSO"); plt.tight_layout()
         plt.savefig(f"{OUT}/05_confusion.png", dpi=130); plt.close()
     curve = ev.get("learning_curve") or {}
     if curve:
@@ -118,18 +118,59 @@ def fig_checkpoint():
         plt.xlabel("число обучающих сессий"); plt.ylabel("точность (movement-only)")
         plt.ylim(0, 1); plt.legend(); plt.grid(alpha=.3); plt.title("Кривая обучения")
         plt.tight_layout(); plt.savefig(f"{OUT}/06_learning_curve.png", dpi=130); plt.close()
-    lobo = ev.get("lobo") or {}
-    if lobo:
-        ks = list(lobo.keys()); acc = [lobo[k2]["accuracy"] for k2 in ks]
+    loso = ev.get("loso") or {}
+    if loso:
+        ks = list(loso.keys()); acc = [loso[k2]["accuracy"] for k2 in ks]
         plt.figure(figsize=(9, 3.5)); plt.bar(ks, acc, color="#4c72b0")
         plt.axhline(np.mean(acc), ls="--", c="r", label=f"среднее {np.mean(acc):.3f}")
         plt.ylim(0, 1); plt.ylabel("move-acc"); plt.xticks(rotation=45)
-        plt.legend(); plt.title("LOBO по сессиям"); plt.tight_layout()
-        plt.savefig(f"{OUT}/07_lobo.png", dpi=130); plt.close()
+        plt.legend(); plt.title("LOSO по сессиям"); plt.tight_layout()
+        plt.savefig(f"{OUT}/07_loso.png", dpi=130); plt.close()
+
+
+def fig_per_config():
+    """Матрица ошибок и LOSO по сессиям отдельно для каждой конфигурации (для Приложения А).
+
+    Рисуется из чекпойнта конфигурации, поэтому после переобучения картинки в статье
+    обновляются вместе с числами (раньше делались вручную и отставали от модели).
+    """
+    made = []
+    for cfgname in ("triceps", "wide"):
+        ck = os.path.join(os.path.dirname(__file__), "..", "data", "models",
+                          f"cnn_transformer_{cfgname}.pt")
+        if not os.path.exists(ck):
+            continue
+        ev = load_eval(ck); names = ev["label_names"]
+        cm = np.array(ev.get("confusion") or [])
+        if cm.size:
+            mv = [n for n in names if n != "rest"]; k = len(mv)
+            c = cm[:k, :k].astype(float); cn = c / c.sum(1, keepdims=True).clip(1) * 100
+            plt.figure(figsize=(6.5, 5.5)); plt.imshow(cn, cmap="Blues", vmin=0, vmax=100)
+            plt.xticks(range(k), mv, rotation=45, ha="right"); plt.yticks(range(k), mv)
+            for i in range(k):
+                for j in range(k):
+                    plt.text(j, i, f"{cn[i,j]:.0f}", ha="center", va="center",
+                             color="white" if cn[i, j] > 50 else "black", fontsize=8)
+            plt.xlabel("предсказано"); plt.ylabel("истинно")
+            plt.title(f"Матрица ошибок (% по строке), LOSO — {cfgname}"); plt.tight_layout()
+            plt.savefig(f"{OUT}/confusion_{cfgname}.png", dpi=130); plt.close()
+            made.append(f"confusion_{cfgname}.png")
+        loso = ev.get("loso") or {}
+        if loso:
+            ks = sorted(loso); acc = [loso[k2]["accuracy"] for k2 in ks]
+            plt.figure(figsize=(9, 3.5)); plt.bar(ks, acc, color="#4c72b0")
+            plt.axhline(np.mean(acc), ls="--", c="r", label=f"среднее {np.mean(acc):.3f}")
+            plt.ylim(0, 1); plt.ylabel("move-acc"); plt.xticks(rotation=45)
+            plt.legend(); plt.title(f"LOSO по сессиям — {cfgname}"); plt.tight_layout()
+            plt.savefig(f"{OUT}/loso_{cfgname}.png", dpi=130); plt.close()
+            made.append(f"loso_{cfgname}.png")
+    return made
 
 
 if __name__ == "__main__":
     fig_signal(); fig_envelope(); fig_rms(); fig_checkpoint()
+    upd = fig_per_config()
     print("PNG сохранены в", os.path.abspath(OUT))
     for f in sorted(glob.glob(f"{OUT}/*.png")):
-        print("  ", os.path.basename(f))
+        mark = "  (обновлено)" if os.path.basename(f) in upd else ""
+        print("  ", os.path.basename(f) + mark)

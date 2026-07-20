@@ -12,7 +12,7 @@ from models import CNNTransformer
 
 def save_checkpoint(model: torch.nn.Module, cfg: Config, label_names: List[str], path: str,
                     history: Optional[list] = None, best_f1: Optional[float] = None,
-                    lobo: Optional[dict] = None, learning_curve: Optional[dict] = None,
+                    loso: Optional[dict] = None, learning_curve: Optional[dict] = None,
                     confusion: Optional[list] = None) -> None:
     torch.save({
         "state_dict": model.state_dict(),
@@ -20,9 +20,9 @@ def save_checkpoint(model: torch.nn.Module, cfg: Config, label_names: List[str],
         "cfg": asdict(cfg),
         "history": history or [],       # [{epoch, train_loss, accuracy, f1_macro}, ...]
         "best_f1": best_f1,
-        "lobo": lobo or {},             # {сессия: {"accuracy":.., "f1_macro":..}}
+        "loso": loso or {},             # {сессия: {"accuracy":.., "f1_macro":..}}
         "learning_curve": learning_curve or {},   # {n_обучающих_сессий: точность}
-        "confusion": confusion or [],   # суммарная матрица ошибок LOBO (список списков)
+        "confusion": confusion or [],   # суммарная матрица ошибок LOSO (список списков)
     }, path)
 
 
@@ -33,12 +33,13 @@ def load_history(path: str) -> Tuple[list, Optional[float]]:
 
 
 def load_eval(path: str) -> dict:
-    """Достать из чекпойнта всё для графиков: история, LOBO, кривая обучения, матрица, классы."""
+    """Достать из чекпойнта всё для графиков: история, LOSO, кривая обучения, матрица, классы."""
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     return {
         "history": ckpt.get("history", []),
         "best_f1": ckpt.get("best_f1", None),
-        "lobo": ckpt.get("lobo", {}),
+        # "lobo" — имя поля в чекпойнтах, сохранённых до переименования метода в LOSO
+        "loso": ckpt.get("loso") or ckpt.get("lobo", {}),
         "learning_curve": ckpt.get("learning_curve", {}),
         "confusion": ckpt.get("confusion", []),
         "label_names": ckpt.get("label_names", []),

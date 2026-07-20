@@ -22,7 +22,7 @@ from config import Config
 from utils.io import parse_txt, trim_recording, Recording
 from utils.preprocess import (process_recording, make_windows, bandpass, notch,
                               active_mask, count_mask, calibrate_threshold,
-                              window_active_fraction, resample_to)
+                              window_active_fraction, resample_to, window_features)
 
 # распайка (0-индекс каналов): пары «одна мышца», нечёт=правая/чёт=левая
 _MUSCLE_PAIRS = {"pec": (0, 1), "delt": (2, 3), "bic": (4, 5), "lat": (6, 7)}
@@ -36,6 +36,7 @@ class WindowedDataset:
     y: np.ndarray            # (N,) int64
     groups: np.ndarray       # (N,) subject id (для GroupKFold / LOSO)
     label_names: List[str]   # индекс класса -> имя
+    F: np.ndarray = None     # (N, n_feat) инженерные признаки окна (опц.)
 
 
 def _target_column(row: pd.Series, task: str) -> str:
@@ -139,7 +140,7 @@ def build_dataset(
     label_to_idx = {name: i for i, name in enumerate(labels)}
     subj_to_idx: Dict[str, int] = {s: i for i, s in enumerate(sorted(man["subject"].unique()))}
 
-    X_list, y_list, g_list = [], [], []
+    X_list, y_list, g_list, F_list = [], [], [], []
     for _, row in man.iterrows():
         target = _target_column(row, cfg.task)
         if target in exclude_labels:
@@ -191,6 +192,8 @@ def build_dataset(
             if wins.shape[0] == 0:
                 continue
 
+        if cfg.n_feat:                                       # признаки окна (Hudgins + акс)
+            F_list.append(np.stack([window_features(w, cfg.n_emg) for w in wins]))
         wins = np.transpose(wins, (0, 2, 1))                 # (n, C, win) для Conv1d
         g = subj_to_idx[str(row["subject"])]
         X_list.append(wins)
@@ -203,7 +206,8 @@ def build_dataset(
     X = np.concatenate(X_list, axis=0)
     y = np.concatenate(y_list, axis=0)
     groups = np.concatenate(g_list, axis=0)
-    return WindowedDataset(X=X, y=y, groups=groups, label_names=labels)
+    F = np.concatenate(F_list, axis=0) if F_list else None
+    return WindowedDataset(X=X, y=y, groups=groups, label_names=labels, F=F)
 
 
 def save_npz(ds: WindowedDataset, path: str) -> None:
@@ -228,9 +232,13 @@ class EMGWindowDataset(Dataset):
     """
 
     def __init__(self, X: np.ndarray, y: np.ndarray, augment: bool = False,
-                 noise: float = 0.05, gain_jitter: float = 0.2, max_shift: int = 20):
+                 noise: float = 0.05, gain_jitter: float = 0.2, max_shift: int = 20,
+                 F: np.ndarray = None):
         self.X = torch.from_numpy(np.ascontiguousarray(X)).float()
         self.y = torch.from_numpy(np.ascontiguousarray(y)).long()
+        # признаки окна: (N, n_feat) или пусто (0,) если не используются
+        self.F = (torch.from_numpy(np.ascontiguousarray(F)).float() if F is not None
+                  else torch.zeros(len(y), 0))
         self.augment = augment
         self.noise = noise
         self.gain_jitter = gain_jitter
@@ -239,7 +247,7 @@ class EMGWindowDataset(Dataset):
     def __len__(self) -> int:
         return len(self.y)
 
-    def __getitem__(self, i: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, i: int):
         x = self.X[i]
         if self.augment:
             x = x + torch.randn_like(x) * self.noise                    # гауссов шум
@@ -248,4 +256,4 @@ class EMGWindowDataset(Dataset):
             if self.max_shift > 0:                                      # сдвиг по времени
                 s = int(torch.randint(-self.max_shift, self.max_shift + 1, (1,)))
                 x = torch.roll(x, shifts=s, dims=1)
-        return x, self.y[i]
+        return x, self.F[i], self.y[i]

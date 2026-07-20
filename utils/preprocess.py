@@ -22,12 +22,31 @@ def _safe_highcut(high: float, fs: float) -> float:
 
 
 def bandpass(x: np.ndarray, fs: float, low: float, high: float, order: int = 4) -> np.ndarray:
-    """Полосовой Баттерворт с нулевой фазой (filtfilt). x: (T, C)."""
-    high = _safe_highcut(high, fs)
-    low = max(1.0, min(low, high - 1.0))
+    """Полосовой Баттерворт с нулевой фазой (filtfilt). x: (T, C).
+
+    high <= 0 или high >= Найквиста -> без верхней границы (highpass от low): пропускаем
+    всё до потолка прибора. Иначе полоса [low, high] с защитой от упора в Найквист.
+    """
     nyq = fs / 2.0
-    b, a = butter(order, [low / nyq, high / nyq], btype="band")
+    low = max(1.0, low)
+    if high <= 0 or high >= nyq:
+        b, a = butter(order, low / nyq, btype="high")
+    else:
+        high = _safe_highcut(high, fs)
+        low = min(low, high - 1.0)
+        b, a = butter(order, [low / nyq, high / nyq], btype="band")
     # filtfilt по оси времени; padlen ограничиваем длиной сигнала
+    padlen = min(3 * max(len(a), len(b)), x.shape[0] - 1)
+    return filtfilt(b, a, x, axis=0, padlen=max(padlen, 0)).astype(np.float32)
+
+
+def _lowband(x: np.ndarray, fs: float, low: float = 0.5, high: float = 5.0,
+             order: int = 2) -> np.ndarray:
+    """Низкочастотная полоса (медленный сдвиг уровня канала при движении). x: (T, C)."""
+    nyq = fs / 2.0
+    lo = max(0.1, low) / nyq
+    hi = min(high, 0.9 * nyq) / nyq
+    b, a = butter(order, [lo, hi], btype="band")
     padlen = min(3 * max(len(a), len(b)), x.shape[0] - 1)
     return filtfilt(b, a, x, axis=0, padlen=max(padlen, 0)).astype(np.float32)
 
@@ -94,14 +113,37 @@ def process_recording(rec: Recording, cfg: Config) -> np.ndarray:
     if cfg.mute_emg:
         emg[:, list(cfg.mute_emg)] = 0.0            # заглушить шумные каналы на входе модели
 
+    parts = [emg]
+    if getattr(cfg, "use_low", False):
+        # низкочастотный блок 0.5-5 Гц: медленный сдвиг уровня канала при движении
+        lo = _lowband(rec.emg, rec.fs, cfg.low_band_low, cfg.low_band_high)
+        lo = resample_to(lo, rec.fs, cfg.fs_target)
+        if cfg.zscore:
+            lo = zscore_per_channel(lo)              # каждый канал к своему масштабу
+        if cfg.mute_emg:
+            lo[:, list(cfg.mute_emg)] = 0.0
+        parts.append(lo)
     if cfg.use_gyro:
         gyro = resample_to(rec.gyro, rec.fs, cfg.fs_target)
         if cfg.zscore:
-            gyro = zscore_per_channel(gyro)
-        # выравниваем длину на случай расхождения на 1 отсчёт после ресемпла
-        n = min(emg.shape[0], gyro.shape[0])
-        return np.concatenate([emg[:n], gyro[:n]], axis=1)
-    return emg
+            gyro = robust_global_norm(gyro)   # общий масштаб на 3 оси — сохраняет НАПРАВЛЕНИЕ
+        parts.append(gyro)                     # (различает lateral вбок vs press вперёд-вверх)
+    n = min(p.shape[0] for p in parts)              # выравниваем длину
+    return np.concatenate([p[:n] for p in parts], axis=1)
+
+
+def window_features(win: np.ndarray, n_emg: int = 8) -> np.ndarray:
+    """Признаки окна (Hudgins по EMG-каналам + направление акселерометра).
+    win: (T, C) — окно в порядке (время, канал), первые n_emg = EMG-полоса, последние 3 = акс.
+    Возврат: вектор [MAV, WL, ZC, SSC (по n_emg каналов) + среднее по 3 осям акс]."""
+    e = win[:, :n_emg]
+    mav = np.abs(e).mean(0)
+    wl = np.abs(np.diff(e, axis=0)).sum(0)
+    zc = (np.diff(np.sign(e), axis=0) != 0).sum(0).astype(np.float32)
+    d = np.diff(e, axis=0)
+    ssc = (np.diff(np.sign(d), axis=0) != 0).sum(0).astype(np.float32)
+    accel = win[:, -3:].mean(0) if win.shape[1] >= n_emg + 3 else np.zeros(3, np.float32)
+    return np.concatenate([mav, wl, zc, ssc, accel]).astype(np.float32)
 
 
 def activity_envelope(emg: np.ndarray, fs: int, smooth_ms: float = 150.0) -> np.ndarray:

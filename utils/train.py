@@ -40,8 +40,8 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device
              ) -> Tuple[Dict[str, float], np.ndarray, np.ndarray]:
     model.eval()
     ys, ps = [], []
-    for xb, yb in loader:
-        logits = model(xb.to(device))
+    for xb, fb, yb in loader:
+        logits = model(xb.to(device), fb.to(device) if fb.numel() else None)
         ps.append(logits.argmax(1).cpu().numpy())
         ys.append(yb.numpy())
     y_true = np.concatenate(ys)
@@ -75,10 +75,11 @@ def train_model(
     for epoch in range(1, cfg.max_epochs + 1):
         model.train()
         running = 0.0
-        for xb, yb in train_loader:
+        for xb, fb, yb in train_loader:
             xb, yb = xb.to(device), yb.to(device)
+            fb = fb.to(device) if fb.numel() else None
             opt.zero_grad()
-            loss = criterion(model(xb), yb)
+            loss = criterion(model(xb, fb), yb)
             loss.backward()
             opt.step()
             running += loss.item() * xb.size(0)
